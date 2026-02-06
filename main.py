@@ -67,7 +67,7 @@ for file in os.listdir(resume_folder):
         resume_texts[file] = text
         resume_names.append(file)
 
-
+#Animesh meri rand
 # -------- AI MATCHING --------
 documents = [job_description] + list(resume_texts.values())
 
