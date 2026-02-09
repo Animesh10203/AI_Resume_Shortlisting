@@ -1,640 +1,822 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import mammoth from "mammoth";
-import { cn } from "@/utils/cn";
-import {
-  buildTfidfVectors,
-  cleanAlpha,
-  cosineSimilarityNormalized,
-  topContributingTerms,
-  type TfidfVector,
-} from "@/utils/tfidf";
+import os
+import re
+import sys
+from dataclasses import dataclass
+from typing import List, Tuple, Optional
 
-// pdfjs-dist setup (worker via CDN to keep this build simple)
-import * as pdfjsLib from "pdfjs-dist";
-pdfjsLib.GlobalWorkerOptions.workerSrc =
-  "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
+from PySide6.QtCore import QObject, Qt, QThread, Signal, QUrl
+from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QPlainTextEdit,
+    QProgressBar,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
-type ParsedResume = {
-  id: string;
-  name: string;
-  file: File;
-  ext: "pdf" | "docx" | "doc" | "txt" | "unknown";
-  text: string; // extracted text for preview
-  cleanedText: string; // cleaned for TF-IDF scoring
-  wordCount: number;
-  score: number; // 0..100
-  status: "Shortlisted" | "Rejected";
-  explain: { term: string; contribution: number }[];
-};
+import PyPDF2
+import docx
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
-type SortKey = "score" | "name" | "words";
 
-type ParsedCorpus = {
-  jobClean: string;
-  resumeCleans: string[];
-  jobVec: TfidfVector;
-  resumeVecs: TfidfVector[];
-};
+# --------------------------
+# Core logic (matches your script)
+# --------------------------
 
-function extOf(name: string): ParsedResume["ext"] {
-  const m = name.toLowerCase().match(/\.([a-z0-9]+)$/);
-  const ext = (m?.[1] ?? "unknown") as ParsedResume["ext"];
-  if (ext === "pdf" || ext === "docx" || ext === "doc" || ext === "txt") return ext;
-  return "unknown";
+def clean_text(text: str) -> str:
+    text = text.lower()
+    text = re.sub(r"[^a-zA-Z ]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def read_pdf(file_path: str) -> str:
+    text = ""
+    with open(file_path, "rb") as file:
+        reader = PyPDF2.PdfReader(file)
+        for page in reader.pages:
+            t = page.extract_text() if page else None
+            if t:
+                text += t + "\n"
+    return text
+
+
+def read_docx(file_path: str) -> str:
+    d = docx.Document(file_path)
+    parts = []
+    for para in d.paragraphs:
+        if para.text:
+            parts.append(para.text)
+    return "\n".join(parts)
+
+
+def detect_ext(path: str) -> str:
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    return ext or "unknown"
+
+
+def extract_text(path: str) -> str:
+    ext = detect_ext(path)
+    if ext == "pdf":
+        return read_pdf(path)
+    if ext == "docx":
+        return read_docx(path)
+    raise ValueError(f"Unsupported file type: .{ext} (supported: .pdf, .docx)")
+
+
+def compute_top_terms(vectorizer: TfidfVectorizer, jd_vec, resume_vec, limit: int = 25) -> List[Tuple[str, float]]:
+    # Element-wise product shows which terms contribute to the dot product.
+    # For L2-normalized TF-IDF, dot product == cosine similarity.
+    contrib = jd_vec.multiply(resume_vec)
+    if contrib.nnz == 0:
+        return []
+    terms = vectorizer.get_feature_names_out()
+    # contrib is 1xN sparse
+    idx = contrib.indices
+    data = contrib.data
+    pairs = list(zip(idx, data))
+    pairs.sort(key=lambda x: x[1], reverse=True)
+    out: List[Tuple[str, float]] = []
+    for i, v in pairs[:limit]:
+        out.append((str(terms[i]), float(v)))
+    return out
+
+
+# --------------------------
+# UI data model
+# --------------------------
+
+
+@dataclass
+class ResumeResult:
+    path: str
+    name: str
+    ext: str
+    words: int
+    score: float
+    status: str
+    text: str
+    top_terms: List[Tuple[str, float]]
+
+
+# --------------------------
+# Background worker
+# --------------------------
+
+
+class ShortlistWorker(QObject):
+    progress = Signal(int, int, str)  # done, total, current filename
+    finished = Signal(list)  # List[ResumeResult]
+    failed = Signal(str)
+
+    def __init__(self, jd_text: str, resume_paths: List[str], threshold: float):
+        super().__init__()
+        self.jd_text = jd_text
+        self.resume_paths = resume_paths
+        self.threshold = threshold
+
+    def run(self):
+        try:
+            jd_clean = clean_text(self.jd_text)
+            if not jd_clean.strip():
+                raise ValueError("Job description/requirements is empty after cleaning.")
+
+            extracted: List[Tuple[str, str, str, int]] = []
+            # (path, name, cleaned, words) + keep raw text later
+            raw_texts: List[str] = []
+
+            total = len(self.resume_paths)
+            for i, path in enumerate(self.resume_paths, start=1):
+                name = os.path.basename(path)
+                self.progress.emit(i - 1, total, name)
+                raw = extract_text(path)
+                raw_texts.append(raw)
+                cleaned = clean_text(raw)
+                words = len(raw.split()) if raw else 0
+                extracted.append((path, name, cleaned, words))
+                self.progress.emit(i, total, name)
+
+            documents = [jd_clean] + [c for (_, _, c, _) in extracted]
+
+            vectorizer = TfidfVectorizer()
+            tfidf_matrix = vectorizer.fit_transform(documents)
+
+            sims = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:]).flatten()
+
+            results: List[ResumeResult] = []
+            jd_vec = tfidf_matrix[0]
+            for idx, sim in enumerate(sims):
+                path, name, _, words = extracted[idx]
+                score = round(float(sim) * 100.0, 2)
+                status = "Shortlisted" if score >= float(self.threshold) else "Rejected"
+                resume_vec = tfidf_matrix[idx + 1]
+                top_terms = compute_top_terms(vectorizer, jd_vec, resume_vec, limit=30)
+                results.append(
+                    ResumeResult(
+                        path=path,
+                        name=name,
+                        ext=detect_ext(path).upper(),
+                        words=words,
+                        score=score,
+                        status=status,
+                        text=raw_texts[idx],
+                        top_terms=top_terms,
+                    )
+                )
+
+            # sort descending by score
+            results.sort(key=lambda r: r.score, reverse=True)
+            self.finished.emit(results)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+# --------------------------
+# Styling
+# --------------------------
+
+
+APP_QSS = """
+QWidget {
+  color: #f4f4f5;
+  font-size: 12px;
 }
 
-function normalizeText(s: string) {
-  return s
-    .replace(/\u00A0/g, " ")
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+QMainWindow, QWidget#Root {
+  background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+    stop:0 #060607, stop:0.55 #0b0c0f, stop:1 #0a0a0b);
 }
 
-async function readTextFile(file: File) {
-  return normalizeText(await file.text());
+QFrame#Card {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
 }
 
-async function parsePdf(file: File) {
-  const buf = await file.arrayBuffer();
-  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-  let out = "";
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const content = await page.getTextContent();
-    const strings = (content.items as unknown[])
-      .map((it) => {
-        if (it && typeof it === "object" && "str" in it) {
-          const s = (it as { str?: unknown }).str;
-          return typeof s === "string" ? s : "";
-        }
-        return "";
-      })
-      .filter(Boolean);
-    out += strings.join(" ") + "\n";
-  }
-  return normalizeText(out);
+QLabel#Title {
+  font-size: 18px;
+  font-weight: 600;
 }
 
-async function parseDocx(file: File) {
-  const buf = await file.arrayBuffer();
-  const res = await mammoth.extractRawText({ arrayBuffer: buf });
-  return normalizeText(res.value ?? "");
+QLabel#Muted {
+  color: rgba(244, 244, 245, 0.65);
 }
 
-function bytesToSize(bytes: number) {
-  const units = ["B", "KB", "MB", "GB"];
-  let b = bytes;
-  let i = 0;
-  while (b >= 1024 && i < units.length - 1) {
-    b /= 1024;
-    i++;
-  }
-  return `${b.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+QPushButton {
+  background: rgba(255, 255, 255, 0.10);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 8px 12px;
+  border-radius: 12px;
+}
+QPushButton:hover { background: rgba(255, 255, 255, 0.14); }
+QPushButton:disabled { color: rgba(244,244,245,0.35); background: rgba(255,255,255,0.06); }
+
+QPlainTextEdit, QLineEdit {
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  padding: 10px;
+  selection-background-color: rgba(255,255,255,0.18);
 }
 
-function safeUrlFor(file: File) {
-  return URL.createObjectURL(file);
+QComboBox, QDoubleSpinBox {
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  padding: 6px 10px;
 }
 
-function formatExtBadge(ext: ParsedResume["ext"]) {
-  switch (ext) {
-    case "pdf":
-      return "PDF";
-    case "docx":
-      return "DOCX";
-    case "doc":
-      return "DOC";
-    case "txt":
-      return "TXT";
-    default:
-      return "FILE";
-  }
+QProgressBar {
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(255,255,255,0.10);
+  border-radius: 10px;
+  text-align: center;
+}
+QProgressBar::chunk {
+  border-radius: 10px;
+  background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+    stop:0 rgba(228,228,231,0.65), stop:1 rgba(255,255,255,0.55));
 }
 
-function uniqueTermCount(cleaned: string) {
-  if (!cleaned.trim()) return 0;
-  const terms = cleaned.split(" ").map((t) => t.trim()).filter(Boolean);
-  return new Set(terms).size;
+QTableWidget {
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 12px;
+  gridline-color: rgba(255,255,255,0.08);
+}
+QHeaderView::section {
+  background: rgba(255,255,255,0.06);
+  color: rgba(244,244,245,0.85);
+  border: 0px;
+  padding: 6px;
 }
 
-async function parseResumeFile(file: File): Promise<{ text: string; ext: ParsedResume["ext"] }> {
-  const ext = extOf(file.name);
-  try {
-    if (ext === "pdf") return { text: await parsePdf(file), ext };
-    if (ext === "docx") return { text: await parseDocx(file), ext };
-    if (ext === "txt") return { text: await readTextFile(file), ext };
-    // .doc (legacy) is not reliably parsable in-browser without server-side conversion.
-    if (ext === "doc") {
-      return { text: normalizeText(await file.text().catch(() => "")), ext };
-    }
-    return { text: normalizeText(await file.text().catch(() => "")), ext: "unknown" };
-  } catch {
-    return { text: "", ext };
-  }
+QListWidget {
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 12px;
+  padding: 6px;
 }
+"""
 
-function buildCorpus(jobText: string, resumeCleans: string[]): ParsedCorpus {
-  const jobClean = cleanAlpha(jobText);
-  const docs = [jobClean, ...resumeCleans];
-  const { vectors } = buildTfidfVectors(docs);
-  const jobVec = vectors[0] ?? new Map();
-  const resumeVecs = vectors.slice(1);
-  return { jobClean, resumeCleans, jobVec, resumeVecs };
-}
 
-export function App() {
-  const [reqFile, setReqFile] = useState<File | null>(null);
-  const [reqText, setReqText] = useState<string>("");
-  const [resumes, setResumes] = useState<File[]>([]);
+# --------------------------
+# Main window
+# --------------------------
 
-  const [parsing, setParsing] = useState(false);
-  const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
-  const [error, setError] = useState<string | null>(null);
 
-  const [results, setResults] = useState<ParsedResume[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Resume Shortlister (PySide6)")
+        self.resize(1200, 720)
 
-  const [sortKey, setSortKey] = useState<SortKey>("score");
-  const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
-  const [minScore, setMinScore] = useState(0);
-  const [threshold, setThreshold] = useState(50);
+        self.resume_paths: List[str] = []
+        self.all_results: List[ResumeResult] = []
+        self.worker_thread: Optional[QThread] = None
+        self.worker: Optional[ShortlistWorker] = None
 
-  const previewRef = useRef<HTMLDivElement | null>(null);
+        root = QWidget(objectName="Root")
+        self.setCentralWidget(root)
 
-  const selected = useMemo(() => results.find((r) => r.id === selectedId) ?? null, [results, selectedId]);
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(16, 16, 16, 16)
+        outer.setSpacing(12)
 
-  const filteredSorted = useMemo(() => {
-    const filtered = results.filter((r) => r.score >= minScore);
-    const dir = sortDir === "desc" ? -1 : 1;
-    const sorted = [...filtered].sort((a, b) => {
-      if (sortKey === "score") return (a.score - b.score) * dir;
-      if (sortKey === "words") return (a.wordCount - b.wordCount) * dir;
-      return a.name.localeCompare(b.name) * dir;
-    });
-    return sorted;
-  }, [results, minScore, sortKey, sortDir]);
+        # Header
+        header = QHBoxLayout()
+        title_box = QVBoxLayout()
 
-  useEffect(() => {
-    if (!selectedId && filteredSorted.length) setSelectedId(filteredSorted[0].id);
-    if (selectedId && !filteredSorted.some((r) => r.id === selectedId)) {
-      setSelectedId(filteredSorted[0]?.id ?? null);
-    }
-  }, [filteredSorted, selectedId]);
+        title = QLabel("Resume Shortlister", objectName="Title")
+        subtitle = QLabel(
+            "Load a requirements .txt + resumes (.pdf/.docx), then score with TF‑IDF + cosine similarity.",
+            objectName="Muted",
+        )
+        subtitle.setWordWrap(True)
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
 
-  useEffect(() => {
-    if (selected && previewRef.current) previewRef.current.scrollTop = 0;
-  }, [selectedId, selected]);
+        header.addLayout(title_box, 1)
 
-  const reqClean = useMemo(() => cleanAlpha(reqText), [reqText]);
-  const reqStats = useMemo(() => {
-    const terms = uniqueTermCount(reqClean);
-    return reqText.trim() ? `${terms} unique term(s) after cleaning` : "Add a requirements .txt or paste requirements below.";
-  }, [reqText, reqClean]);
+        self.run_btn = QPushButton("Run shortlist")
+        self.run_btn.clicked.connect(self.run_shortlist)
 
-  async function onPickRequirements(file: File | null) {
-    setError(null);
-    setReqFile(file);
-    if (!file) {
-      setReqText("");
-      return;
-    }
-    try {
-      const txt = await readTextFile(file);
-      setReqText(txt);
-    } catch {
-      setError("Could not read requirements file.");
-    }
-  }
+        self.open_btn = QPushButton("Open selected")
+        self.open_btn.clicked.connect(self.open_selected)
+        self.open_btn.setDisabled(True)
 
-  function openSelected() {
-    if (!selected) return;
-    const url = safeUrlFor(selected.file);
-    window.open(url, "_blank", "noopener,noreferrer");
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  }
+        self.clear_btn = QPushButton("Reset")
+        self.clear_btn.clicked.connect(self.reset_all)
 
-  async function runShortlist() {
-    setError(null);
-    setParsing(true);
-    setResults([]);
-    setSelectedId(null);
+        header.addWidget(self.run_btn)
+        header.addWidget(self.open_btn)
+        header.addWidget(self.clear_btn)
 
-    const total = resumes.length;
-    setProgress({ done: 0, total });
+        outer.addLayout(header)
 
-    if (!reqText.trim()) {
-      setParsing(false);
-      setError("Add a requirements .txt first (or paste requirements). A match score needs something to match against.");
-      return;
-    }
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        outer.addLayout(body, 1)
 
-    if (total === 0) {
-      setParsing(false);
-      setError("Add at least one resume file (.pdf/.docx).");
-      return;
-    }
+        # Left control column
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        body.addLayout(left, 0)
 
-    // 1) Parse all resumes (text extraction)
-    const parsed: Omit<ParsedResume, "score" | "status" | "explain">[] = [];
-    for (let i = 0; i < resumes.length; i++) {
-      const file = resumes[i]!;
-      const { text, ext } = await parseResumeFile(file);
-      const wordCount = text ? text.split(/\s+/).filter(Boolean).length : 0;
-      parsed.push({
-        id: `${file.name}-${file.size}-${file.lastModified}`,
-        name: file.name,
-        file,
-        ext,
-        text,
-        cleanedText: cleanAlpha(text),
-        wordCount,
-      });
-      setProgress({ done: i + 1, total });
-    }
+        # Requirements card
+        req_card = self.card()
+        req_layout = QVBoxLayout(req_card)
+        req_layout.setContentsMargins(14, 14, 14, 14)
+        req_layout.setSpacing(8)
 
-    // 2) TF-IDF + cosine similarity (mirrors your Python approach)
-    const corpus = buildCorpus(reqText, parsed.map((p) => p.cleanedText));
+        req_header = QHBoxLayout()
+        req_header.addWidget(QLabel("Requirements (.txt)"))
+        req_header.addStretch(1)
+        self.req_path = QLineEdit()
+        self.req_path.setPlaceholderText("No file selected")
+        self.req_path.setReadOnly(True)
 
-    const computed: ParsedResume[] = parsed.map((p, idx) => {
-      const rVec = corpus.resumeVecs[idx] ?? new Map();
-      const sim = cosineSimilarityNormalized(corpus.jobVec, rVec); // 0..1
-      const score = Math.round(sim * 10000) / 100; // keep 2 decimals like Python
-      const status: ParsedResume["status"] = score >= threshold ? "Shortlisted" : "Rejected";
-      const explain = topContributingTerms(corpus.jobVec, rVec, 30);
-      return { ...p, score, status, explain };
-    });
+        req_layout.addLayout(req_header)
 
-    setResults(computed);
-    setParsing(false);
-  }
+        pick_req_row = QHBoxLayout()
+        self.pick_req_btn = QPushButton("Load requirements")
+        self.pick_req_btn.clicked.connect(self.pick_requirements)
+        pick_req_row.addWidget(self.pick_req_btn)
+        pick_req_row.addWidget(self.req_path, 1)
+        req_layout.addLayout(pick_req_row)
 
-  function resetAll() {
-    setError(null);
-    setReqFile(null);
-    setReqText("");
-    setResumes([]);
-    setResults([]);
-    setSelectedId(null);
-    setMinScore(0);
-    setThreshold(50);
-    setSortKey("score");
-    setSortDir("desc");
-    setProgress({ done: 0, total: 0 });
-  }
+        self.req_edit = QPlainTextEdit()
+        self.req_edit.setPlaceholderText("Paste requirements / job description here…")
+        self.req_edit.setMaximumHeight(170)
+        req_layout.addWidget(self.req_edit)
 
-  // Update status when threshold changes (without re-parsing)
-  useEffect(() => {
-    if (results.length === 0) return;
-    setResults((prev) =>
-      prev.map((r) => ({
-        ...r,
-        status: r.score >= threshold ? "Shortlisted" : "Rejected",
-      }))
-    );
-  }, [threshold]);
+        hint = QLabel("Cleaning matches your script: lowercase + keep letters/spaces only.", objectName="Muted")
+        hint.setWordWrap(True)
+        req_layout.addWidget(hint)
 
-  return (
-    <div className="min-h-screen bg-[radial-gradient(1200px_800px_at_20%_10%,rgba(255,255,255,0.08),transparent_60%),radial-gradient(900px_600px_at_80%_0%,rgba(255,255,255,0.06),transparent_55%),linear-gradient(135deg,#060607_0%,#0b0c0f_35%,#0a0a0b_100%)] text-zinc-100">
-      <div className="mx-auto max-w-6xl px-4 py-8">
-        <header className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-          <div className="space-y-1">
-            <h1 className="text-2xl font-semibold tracking-tight">Resume Shortlister</h1>
-            <p className="text-sm text-zinc-300/80">
-              Dark minimal shortlist UI. Scoring = TF‑IDF + cosine similarity (like your Python script).
-            </p>
-          </div>
+        left.addWidget(req_card)
 
-          <div className="flex flex-wrap gap-2">
-            <button
-              className="rounded-xl bg-white/10 px-4 py-2 text-sm font-medium text-zinc-100 ring-1 ring-white/10 hover:bg-white/15 disabled:opacity-50"
-              onClick={runShortlist}
-              disabled={parsing}
-              title="Parse resumes and compute match scores"
-            >
-              {parsing ? "Scoring…" : "Run shortlist"}
-            </button>
-            <button
-              className="rounded-xl bg-white/5 px-4 py-2 text-sm font-medium text-zinc-200 ring-1 ring-white/10 hover:bg-white/10 disabled:opacity-50"
-              onClick={resetAll}
-              disabled={parsing}
-            >
-              Reset
-            </button>
-          </div>
-        </header>
+        # Resumes card
+        res_card = self.card()
+        res_layout = QVBoxLayout(res_card)
+        res_layout.setContentsMargins(14, 14, 14, 14)
+        res_layout.setSpacing(8)
 
-        <div className="mt-6 grid gap-4 lg:grid-cols-[360px_1fr]">
-          {/* Left panel */}
-          <section className="rounded-2xl bg-white/5 p-4 ring-1 ring-white/10 backdrop-blur">
-            <div className="space-y-4">
-              <div>
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-zinc-100">Requirements</h2>
-                  <span className="text-xs text-zinc-400">.txt</span>
-                </div>
+        res_layout.addWidget(QLabel("Resumes (.pdf / .docx)"))
 
-                <label className="mt-2 block rounded-xl bg-black/30 p-3 ring-1 ring-white/10 hover:bg-black/40">
-                  <input
-                    type="file"
-                    accept=".txt,text/plain"
-                    className="block w-full text-sm text-zinc-200 file:mr-3 file:rounded-lg file:border-0 file:bg-white/10 file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-zinc-100 hover:file:bg-white/15"
-                    onChange={(e) => onPickRequirements(e.target.files?.[0] ?? null)}
-                    disabled={parsing}
-                  />
-                  <div className="mt-2 text-xs text-zinc-400">
-                    {reqFile ? `${reqFile.name} • ${bytesToSize(reqFile.size)}` : reqStats}
-                  </div>
-                </label>
+        add_row = QHBoxLayout()
+        self.add_res_btn = QPushButton("Add resumes")
+        self.add_res_btn.clicked.connect(self.pick_resumes)
+        self.add_folder_btn = QPushButton("Add folder")
+        self.add_folder_btn.clicked.connect(self.pick_folder)
+        add_row.addWidget(self.add_res_btn)
+        add_row.addWidget(self.add_folder_btn)
+        res_layout.addLayout(add_row)
 
-                <div className="mt-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-zinc-300/80">Or paste requirements</span>
-                    <span className="text-xs text-zinc-500">{reqText.length.toLocaleString()} chars</span>
-                  </div>
-                  <textarea
-                    value={reqText}
-                    onChange={(e) => setReqText(e.target.value)}
-                    disabled={parsing}
-                    className="mt-2 h-28 w-full resize-none rounded-xl bg-black/30 p-3 text-sm text-zinc-100 placeholder:text-zinc-500 ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-white/20"
-                    placeholder="Paste the job requirements/description here…"
-                  />
-                  <div className="mt-2 text-xs text-zinc-400">Cleaned like Python: lowercase + letters/spaces only.</div>
-                </div>
-              </div>
+        self.resume_count = QLabel("0 file(s) selected", objectName="Muted")
+        res_layout.addWidget(self.resume_count)
 
-              <div className="h-px bg-white/10" />
+        self.resume_list = QListWidget()
+        self.resume_list.setMaximumHeight(220)
+        res_layout.addWidget(self.resume_list)
 
-              <div>
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold text-zinc-100">Resumes</h2>
-                  <span className="text-xs text-zinc-400">PDF/DOCX</span>
-                </div>
+        rm_row = QHBoxLayout()
+        self.remove_sel_btn = QPushButton("Remove selected")
+        self.remove_sel_btn.clicked.connect(self.remove_selected_resume)
+        self.clear_res_btn = QPushButton("Clear resumes")
+        self.clear_res_btn.clicked.connect(self.clear_resumes)
+        rm_row.addWidget(self.remove_sel_btn)
+        rm_row.addWidget(self.clear_res_btn)
+        res_layout.addLayout(rm_row)
 
-                <label className="mt-2 block rounded-xl bg-black/30 p-3 ring-1 ring-white/10 hover:bg-black/40">
-                  <input
-                    type="file"
-                    multiple
-                    accept=".pdf,.docx,.doc,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
-                    className="block w-full text-sm text-zinc-200 file:mr-3 file:rounded-lg file:border-0 file:bg-white/10 file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-zinc-100 hover:file:bg-white/15"
-                    onChange={(e) => setResumes(Array.from(e.target.files ?? []))}
-                    disabled={parsing}
-                  />
-                  <div className="mt-2 text-xs text-zinc-400">
-                    {resumes.length ? `${resumes.length} file(s) selected` : "Choose multiple resumes"}
-                  </div>
-                </label>
+        left.addWidget(res_card)
 
-                <div className="mt-3 flex items-center gap-2">
-                  <label className="text-xs text-zinc-300/80">Min score (filter)</label>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={minScore}
-                    onChange={(e) => setMinScore(Number(e.target.value))}
-                    disabled={parsing}
-                    className="w-full"
-                  />
-                  <span className="w-12 text-right text-xs tabular-nums text-zinc-200">{minScore}%</span>
-                </div>
+        # Settings card
+        settings_card = self.card()
+        s_layout = QVBoxLayout(settings_card)
+        s_layout.setContentsMargins(14, 14, 14, 14)
+        s_layout.setSpacing(10)
 
-                <div className="mt-2 flex items-center gap-2">
-                  <label className="text-xs text-zinc-300/80">Shortlist threshold</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={threshold}
-                    onChange={(e) => setThreshold(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
-                    disabled={parsing}
-                    className="w-20 rounded-xl bg-black/30 px-3 py-2 text-sm text-zinc-100 ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-white/20"
-                  />
-                  <span className="text-xs text-zinc-500">(Python default in your print logic: 50)</span>
-                </div>
+        s_layout.addWidget(QLabel("Scoring / display"))
 
-                <div className="mt-3 grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="text-xs text-zinc-300/80">Sort</label>
-                    <select
-                      className="mt-1 w-full rounded-xl bg-black/30 px-3 py-2 text-sm text-zinc-100 ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-white/20"
-                      value={sortKey}
-                      onChange={(e) => setSortKey(e.target.value as SortKey)}
-                      disabled={parsing}
-                    >
-                      <option value="score">Match %</option>
-                      <option value="name">Name</option>
-                      <option value="words">Word count</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-xs text-zinc-300/80">Direction</label>
-                    <select
-                      className="mt-1 w-full rounded-xl bg-black/30 px-3 py-2 text-sm text-zinc-100 ring-1 ring-white/10 focus:outline-none focus:ring-2 focus:ring-white/20"
-                      value={sortDir}
-                      onChange={(e) => setSortDir(e.target.value as "asc" | "desc")}
-                      disabled={parsing}
-                    >
-                      <option value="desc">Desc</option>
-                      <option value="asc">Asc</option>
-                    </select>
-                  </div>
-                </div>
+        thr_row = QHBoxLayout()
+        thr_row.addWidget(QLabel("Shortlist threshold (%)", objectName="Muted"))
+        self.threshold = QDoubleSpinBox()
+        self.threshold.setRange(0, 100)
+        self.threshold.setSingleStep(1)
+        self.threshold.setDecimals(0)
+        self.threshold.setValue(50)
+        thr_row.addStretch(1)
+        thr_row.addWidget(self.threshold)
+        s_layout.addLayout(thr_row)
 
-                {parsing && (
-                  <div className="mt-4 rounded-xl bg-black/30 p-3 ring-1 ring-white/10">
-                    <div className="flex items-center justify-between text-xs text-zinc-300/80">
-                      <span>Processing</span>
-                      <span className="tabular-nums">
-                        {progress.done}/{progress.total}
-                      </span>
-                    </div>
-                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/10">
-                      <div
-                        className="h-full bg-gradient-to-r from-zinc-200/70 to-white/70"
-                        style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }}
-                      />
-                    </div>
-                    <div className="mt-2 text-xs text-zinc-500">All parsing/scoring happens locally in your browser.</div>
-                  </div>
-                )}
+        min_row = QHBoxLayout()
+        min_row.addWidget(QLabel("Min score filter (%)", objectName="Muted"))
+        self.min_score = QDoubleSpinBox()
+        self.min_score.setRange(0, 100)
+        self.min_score.setSingleStep(1)
+        self.min_score.setDecimals(0)
+        self.min_score.setValue(0)
+        self.min_score.valueChanged.connect(self.refresh_table)
+        min_row.addStretch(1)
+        min_row.addWidget(self.min_score)
+        s_layout.addLayout(min_row)
 
-                {error && (
-                  <div className="mt-4 rounded-xl bg-red-500/10 p-3 text-sm text-red-200 ring-1 ring-red-500/20">
-                    {error}
-                  </div>
-                )}
+        sort_row = QHBoxLayout()
+        sort_row.addWidget(QLabel("Sort", objectName="Muted"))
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItems(["Match % (desc)", "Match % (asc)", "Name (A→Z)", "Word count (desc)"])
+        self.sort_combo.currentIndexChanged.connect(self.refresh_table)
+        sort_row.addStretch(1)
+        sort_row.addWidget(self.sort_combo)
+        s_layout.addLayout(sort_row)
 
-                <div className="mt-4 text-xs text-zinc-500">
-                  Note: legacy <span className="text-zinc-300">.doc</span> parsing is limited in-browser. Prefer{" "}
-                  <span className="text-zinc-300">.pdf</span> or <span className="text-zinc-300">.docx</span>.
-                </div>
-              </div>
-            </div>
-          </section>
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("Idle")
+        s_layout.addWidget(self.progress)
 
-          {/* Right panel */}
-          <section className="grid gap-4 lg:grid-cols-[360px_1fr]">
-            <div className="rounded-2xl bg-white/5 ring-1 ring-white/10 backdrop-blur">
-              <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-                <h2 className="text-sm font-semibold text-zinc-100">Results</h2>
-                <span className="text-xs text-zinc-400">{filteredSorted.length} shown</span>
-              </div>
+        left.addWidget(settings_card)
+        left.addStretch(1)
 
-              <div className="max-h-[66vh] overflow-auto p-2">
-                {filteredSorted.length === 0 ? (
-                  <div className="p-4 text-sm text-zinc-400">
-                    Upload requirements + resumes, then click <span className="text-zinc-200">Run shortlist</span>.
-                  </div>
-                ) : (
-                  <ul className="space-y-2">
-                    {filteredSorted.map((r) => {
-                      const active = r.id === selectedId;
-                      const statusTone =
-                        r.status === "Shortlisted"
-                          ? "bg-emerald-500/10 text-emerald-100 ring-emerald-400/20"
-                          : "bg-zinc-500/10 text-zinc-200 ring-white/10";
+        # Right panel (results + preview)
+        right_split = QSplitter(Qt.Vertical)
+        body.addWidget(right_split, 1)
 
-                      return (
-                        <li key={r.id}>
-                          <button
-                            onClick={() => setSelectedId(r.id)}
-                            className={cn(
-                              "w-full rounded-xl p-3 text-left ring-1 transition",
-                              active
-                                ? "bg-white/10 ring-white/20"
-                                : "bg-black/20 ring-white/10 hover:bg-black/30 hover:ring-white/15"
-                            )}
-                          >
-                            <div className="flex items-start justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className="inline-flex items-center rounded-lg bg-white/10 px-2 py-0.5 text-[11px] font-semibold text-zinc-200 ring-1 ring-white/10">
-                                    {formatExtBadge(r.ext)}
-                                  </span>
-                                  <span className="truncate text-sm font-medium text-zinc-100">{r.name}</span>
-                                </div>
-                                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-                                  <span>{r.wordCount.toLocaleString()} words</span>
-                                  <span className="text-zinc-600">•</span>
-                                  <span>{bytesToSize(r.file.size)}</span>
-                                  <span className="text-zinc-600">•</span>
-                                  <span className={cn("rounded-lg px-2 py-0.5 ring-1", statusTone)}>{r.status}</span>
-                                </div>
-                              </div>
+        # Results card
+        results_card = self.card()
+        rc_layout = QVBoxLayout(results_card)
+        rc_layout.setContentsMargins(14, 14, 14, 14)
+        rc_layout.setSpacing(10)
 
-                              <div className="flex flex-col items-end gap-1">
-                                <span className="text-sm font-semibold tabular-nums text-zinc-100">{r.score}%</span>
-                                <div className="h-1.5 w-16 overflow-hidden rounded-full bg-white/10">
-                                  <div
-                                    className={cn(
-                                      "h-full",
-                                      r.score >= threshold
-                                        ? "bg-gradient-to-r from-emerald-300/80 to-emerald-100/80"
-                                        : "bg-gradient-to-r from-zinc-300/50 to-white/40"
-                                    )}
-                                    style={{ width: `${Math.max(0, Math.min(100, r.score))}%` }}
-                                  />
-                                </div>
-                              </div>
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </div>
-            </div>
+        results_header = QHBoxLayout()
+        results_header.addWidget(QLabel("Results"))
+        results_header.addStretch(1)
+        self.results_meta = QLabel("0 shown", objectName="Muted")
+        results_header.addWidget(self.results_meta)
+        rc_layout.addLayout(results_header)
 
-            <div className="rounded-2xl bg-white/5 ring-1 ring-white/10 backdrop-blur">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
-                <div className="min-w-0">
-                  <h2 className="truncate text-sm font-semibold text-zinc-100">Preview</h2>
-                  <div className="mt-0.5 text-xs text-zinc-400">
-                    {selected ? (
-                      <span className="truncate">{selected.name} • {selected.score}% • {selected.status}</span>
-                    ) : (
-                      "Select a resume"
-                    )}
-                  </div>
-                </div>
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Resume", "Match %", "Status", "Type", "Words"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self.on_selection_changed)
+        self.table.itemDoubleClicked.connect(lambda *_: self.open_selected())
+        self.table.setSortingEnabled(False)
+        rc_layout.addWidget(self.table)
 
-                <div className="flex items-center gap-2">
-                  <button
-                    className="rounded-xl bg-white/10 px-3 py-2 text-xs font-medium text-zinc-100 ring-1 ring-white/10 hover:bg-white/15 disabled:opacity-40"
-                    onClick={openSelected}
-                    disabled={!selected}
-                    title="Open the original file in a new tab"
-                  >
-                    Open file
-                  </button>
-                </div>
-              </div>
+        right_split.addWidget(results_card)
 
-              {selected ? (
-                <div className="grid gap-4 p-4 lg:grid-cols-[1fr_240px]">
-                  <div className="space-y-3">
-                    <div
-                      ref={previewRef}
-                      className="max-h-[54vh] overflow-auto rounded-xl bg-black/30 p-3 text-sm leading-relaxed text-zinc-100 ring-1 ring-white/10"
-                    >
-                      {selected.text ? (
-                        <pre className="whitespace-pre-wrap break-words font-sans">{selected.text}</pre>
-                      ) : (
-                        <div className="text-zinc-400">No text extracted. (If this is a scanned PDF, it may need OCR.)</div>
-                      )}
-                    </div>
+        # Preview card
+        preview_card = self.card()
+        pc_layout = QVBoxLayout(preview_card)
+        pc_layout.setContentsMargins(14, 14, 14, 14)
+        pc_layout.setSpacing(10)
 
-                    <div className="text-xs text-zinc-500">
-                      This preview is extracted text; formatting may differ from the original.
-                    </div>
-                  </div>
+        prev_header = QHBoxLayout()
+        prev_header.addWidget(QLabel("Preview"))
+        prev_header.addStretch(1)
+        self.preview_meta = QLabel("No selection", objectName="Muted")
+        prev_header.addWidget(self.preview_meta)
+        pc_layout.addLayout(prev_header)
 
-                  <aside className="space-y-3">
-                    <div className="rounded-xl bg-black/30 p-3 ring-1 ring-white/10">
-                      <div className="text-xs font-semibold text-zinc-200">Top matching terms (TF‑IDF)</div>
-                      <div className="mt-1 text-xs text-zinc-400">Terms that contributed most to cosine similarity.</div>
-                      <div className="mt-3 max-h-[44vh] overflow-auto">
-                        {selected.explain.length === 0 ? (
-                          <div className="text-sm text-zinc-400">No overlapping terms after cleaning.</div>
-                        ) : (
-                          <ul className="space-y-2">
-                            {selected.explain.map((m) => (
-                              <li key={m.term} className="flex items-center justify-between gap-3">
-                                <span className="truncate text-xs text-zinc-200">{m.term}</span>
-                                <span className="rounded-md bg-white/10 px-2 py-0.5 text-xs tabular-nums text-zinc-100 ring-1 ring-white/10">
-                                  {m.contribution.toFixed(4)}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                      <div className="mt-2 text-xs text-zinc-500">
-                        Clean step matches Python: only a-z and spaces. (So "C++" becomes "c".)
-                      </div>
-                    </div>
+        preview_split = QSplitter(Qt.Horizontal)
+        pc_layout.addWidget(preview_split, 1)
 
-                    <div className="rounded-xl bg-black/30 p-3 ring-1 ring-white/10">
-                      <div className="text-xs font-semibold text-zinc-200">Job description (cleaned)</div>
-                      <div className="mt-2 max-h-28 overflow-auto rounded-lg bg-black/30 p-2 text-[11px] text-zinc-200 ring-1 ring-white/10">
-                        {reqClean || <span className="text-zinc-500">(empty)</span>}
-                      </div>
-                    </div>
-                  </aside>
-                </div>
-              ) : (
-                <div className="p-6 text-sm text-zinc-400">No resume selected.</div>
-              )}
-            </div>
-          </section>
-        </div>
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setPlaceholderText("Select a resume to preview extracted text…")
+        self.preview.setFont(QFont("System", 10))
 
-        <footer className="mt-8 text-xs text-zinc-500">
-          Want this as an actual Python desktop GUI (Tkinter/PySide) with folder-picking and opening files via OS? I can port this exact flow.
-        </footer>
-      </div>
-    </div>
-  );
-}
+        right_side = QWidget()
+        rs_layout = QVBoxLayout(right_side)
+        rs_layout.setContentsMargins(0, 0, 0, 0)
+        rs_layout.setSpacing(8)
+
+        rs_layout.addWidget(QLabel("Top matching terms (TF‑IDF)", objectName="Muted"))
+        self.terms = QListWidget()
+        rs_layout.addWidget(self.terms, 1)
+
+        preview_split.addWidget(self.preview)
+        preview_split.addWidget(right_side)
+        preview_split.setStretchFactor(0, 3)
+        preview_split.setStretchFactor(1, 1)
+
+        right_split.addWidget(preview_card)
+        right_split.setStretchFactor(0, 3)
+        right_split.setStretchFactor(1, 2)
+
+    def card(self) -> QFrame:
+        f = QFrame(objectName="Card")
+        return f
+
+    # --------------------------
+    # File picking
+    # --------------------------
+
+    def pick_requirements(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select requirements text file", "", "Text files (*.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                txt = f.read()
+            self.req_path.setText(path)
+            self.req_edit.setPlainText(txt)
+        except Exception as e:
+            self.show_error(f"Could not read requirements file:\n{e}")
+
+    def pick_resumes(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select resumes",
+            "",
+            "Resumes (*.pdf *.docx);;PDF (*.pdf);;Word (.docx) (*.docx);;All files (*)",
+        )
+        if not paths:
+            return
+        self.add_resume_paths(paths)
+
+    def pick_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select resume folder")
+        if not folder:
+            return
+        paths: List[str] = []
+        try:
+            for name in os.listdir(folder):
+                p = os.path.join(folder, name)
+                if not os.path.isfile(p):
+                    continue
+                ext = detect_ext(p)
+                if ext in ("pdf", "docx"):
+                    paths.append(p)
+        except Exception as e:
+            self.show_error(f"Could not read folder:\n{e}")
+            return
+        if not paths:
+            QMessageBox.information(self, "No resumes found", "No .pdf or .docx files found in that folder.")
+            return
+        self.add_resume_paths(paths)
+
+    def add_resume_paths(self, paths: List[str]):
+        # de-duplicate while preserving order
+        existing = set(self.resume_paths)
+        added = 0
+        for p in paths:
+            p = os.path.abspath(p)
+            ext = detect_ext(p)
+            if ext not in ("pdf", "docx"):
+                continue
+            if p in existing:
+                continue
+            existing.add(p)
+            self.resume_paths.append(p)
+            self.resume_list.addItem(p)
+            added += 1
+
+        self.resume_count.setText(f"{len(self.resume_paths)} file(s) selected")
+        if added == 0 and paths:
+            QMessageBox.information(self, "Nothing added", "No new supported files were added (supported: .pdf, .docx).")
+
+    def remove_selected_resume(self):
+        row = self.resume_list.currentRow()
+        if row < 0:
+            return
+        item = self.resume_list.takeItem(row)
+        if item:
+            p = item.text()
+            self.resume_paths = [x for x in self.resume_paths if x != p]
+        self.resume_count.setText(f"{len(self.resume_paths)} file(s) selected")
+
+    def clear_resumes(self):
+        self.resume_paths = []
+        self.resume_list.clear()
+        self.resume_count.setText("0 file(s) selected")
+
+    # --------------------------
+    # Run / results
+    # --------------------------
+
+    def set_busy(self, busy: bool):
+        for w in [self.run_btn, self.pick_req_btn, self.add_res_btn, self.add_folder_btn, self.clear_btn,
+                  self.remove_sel_btn, self.clear_res_btn, self.threshold, self.min_score, self.sort_combo]:
+            w.setDisabled(busy)
+        self.open_btn.setDisabled(busy or self.get_selected_result() is None)
+
+    def run_shortlist(self):
+        if self.worker_thread is not None:
+            return
+
+        jd = self.req_edit.toPlainText().strip()
+        if not jd:
+            self.show_error("Add requirements text (load a .txt or paste it).")
+            return
+        if not self.resume_paths:
+            self.show_error("Add at least one resume (.pdf/.docx).")
+            return
+
+        self.set_busy(True)
+        self.progress.setValue(0)
+        self.progress.setFormat("Starting…")
+        self.all_results = []
+        self.table.setRowCount(0)
+        self.preview.clear()
+        self.terms.clear()
+        self.preview_meta.setText("No selection")
+        self.open_btn.setDisabled(True)
+
+        self.worker_thread = QThread()
+        self.worker = ShortlistWorker(jd_text=jd, resume_paths=list(self.resume_paths), threshold=float(self.threshold.value()))
+        self.worker.moveToThread(self.worker_thread)
+
+        self.worker_thread.started.connect(self.worker.run)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished.connect(self.on_finished)
+        self.worker.failed.connect(self.on_failed)
+
+        # cleanup
+        self.worker.finished.connect(self.worker_thread.quit)
+        self.worker.failed.connect(self.worker_thread.quit)
+        self.worker_thread.finished.connect(self.on_thread_finished)
+
+        self.worker_thread.start()
+
+    def on_progress(self, done: int, total: int, name: str):
+        if total <= 0:
+            self.progress.setValue(0)
+            self.progress.setFormat("Working…")
+            return
+        pct = int((done / total) * 100)
+        self.progress.setValue(pct)
+        self.progress.setFormat(f"Processing {done}/{total}: {name}")
+
+    def on_finished(self, results: list):
+        self.all_results = list(results)
+        self.progress.setValue(100)
+        self.progress.setFormat(f"Done • {len(self.all_results)} resume(s)")
+        self.refresh_table()
+        # auto-select first
+        if self.table.rowCount() > 0:
+            self.table.selectRow(0)
+
+    def on_failed(self, message: str):
+        self.progress.setValue(0)
+        self.progress.setFormat("Failed")
+        self.show_error(message)
+
+    def on_thread_finished(self):
+        if self.worker_thread:
+            self.worker_thread.deleteLater()
+        if self.worker:
+            self.worker.deleteLater()
+        self.worker_thread = None
+        self.worker = None
+        self.set_busy(False)
+
+    def refresh_table(self):
+        if not self.all_results:
+            self.table.setRowCount(0)
+            self.results_meta.setText("0 shown")
+            return
+
+        min_score = float(self.min_score.value())
+        filtered = [r for r in self.all_results if r.score >= min_score]
+
+        mode = self.sort_combo.currentText()
+        if mode == "Match % (asc)":
+            filtered.sort(key=lambda r: r.score)
+        elif mode == "Name (A→Z)":
+            filtered.sort(key=lambda r: r.name.lower())
+        elif mode == "Word count (desc)":
+            filtered.sort(key=lambda r: r.words, reverse=True)
+        else:
+            filtered.sort(key=lambda r: r.score, reverse=True)
+
+        self.table.setRowCount(len(filtered))
+        self.table.setColumnWidth(0, 420)
+        self.table.setColumnWidth(1, 90)
+        self.table.setColumnWidth(2, 120)
+        self.table.setColumnWidth(3, 60)
+        self.table.setColumnWidth(4, 90)
+
+        for row, r in enumerate(filtered):
+            it_name = QTableWidgetItem(r.name)
+            it_name.setData(Qt.UserRole, r)
+
+            it_score = QTableWidgetItem(f"{r.score:.2f}")
+            it_score.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+            it_status = QTableWidgetItem(r.status)
+            it_type = QTableWidgetItem(r.ext)
+            it_words = QTableWidgetItem(str(r.words))
+            it_words.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+            # subtle highlighting
+            if r.status == "Shortlisted":
+                for it in (it_name, it_score, it_status, it_type, it_words):
+                    it.setBackground(Qt.transparent)
+                    it.setForeground(Qt.white)
+                it_status.setForeground(Qt.green)
+            else:
+                it_status.setForeground(Qt.lightGray)
+
+            self.table.setItem(row, 0, it_name)
+            self.table.setItem(row, 1, it_score)
+            self.table.setItem(row, 2, it_status)
+            self.table.setItem(row, 3, it_type)
+            self.table.setItem(row, 4, it_words)
+
+        self.results_meta.setText(f"{len(filtered)} shown")
+
+    def get_selected_result(self) -> Optional[ResumeResult]:
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        item = self.table.item(row, 0)
+        if not item:
+            return None
+        r = item.data(Qt.UserRole)
+        return r if isinstance(r, ResumeResult) else None
+
+    def on_selection_changed(self):
+        r = self.get_selected_result()
+        if not r:
+            self.preview_meta.setText("No selection")
+            self.preview.clear()
+            self.terms.clear()
+            self.open_btn.setDisabled(True)
+            return
+
+        self.open_btn.setDisabled(False)
+        self.preview_meta.setText(f"{r.name} • {r.score:.2f}% • {r.status}")
+        self.preview.setPlainText(r.text or "(No text extracted. If this is a scanned PDF, it may need OCR.)")
+
+        self.terms.clear()
+        if not r.top_terms:
+            self.terms.addItem("(No overlapping terms after cleaning)")
+        else:
+            for term, val in r.top_terms:
+                item = QListWidgetItem(f"{term}   {val:.4f}")
+                self.terms.addItem(item)
+
+    def open_selected(self):
+        r = self.get_selected_result()
+        if not r:
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(r.path))
+
+    def reset_all(self):
+        # if worker running, ignore
+        if self.worker_thread is not None:
+            return
+        self.req_path.clear()
+        self.req_edit.clear()
+        self.clear_resumes()
+        self.all_results = []
+        self.table.setRowCount(0)
+        self.preview.clear()
+        self.terms.clear()
+        self.results_meta.setText("0 shown")
+        self.preview_meta.setText("No selection")
+        self.progress.setValue(0)
+        self.progress.setFormat("Idle")
+        self.open_btn.setDisabled(True)
+        self.threshold.setValue(50)
+        self.min_score.setValue(0)
+        self.sort_combo.setCurrentIndex(0)
+
+    def show_error(self, message: str):
+        QMessageBox.critical(self, "Error", message)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(APP_QSS)
+
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
