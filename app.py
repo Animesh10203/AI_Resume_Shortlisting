@@ -41,9 +41,10 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 def clean_text(text: str) -> str:
     text = text.lower()
-    text = re.sub(r"[^a-zA-Z ]", "", text)
+    text = re.sub(r"[^a-zA-Z0-9+# ]", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
 
 
 def read_pdf(file_path: str) -> str:
