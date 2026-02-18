@@ -1,8 +1,3 @@
-# =========================================================
-# FINAL FIXED AI RESUME MATCHER
-# Proper JD Parsing + Structured ATS Logic
-# =========================================================
-
 import sys
 import subprocess
 import platform
